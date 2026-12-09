@@ -70,7 +70,52 @@ print("Spin State:", best["sample"].tolist())
 
 ---
 
-## Architecture & Algorithm
+## Architecture
+
+```mermaid
+flowchart TD
+    IN["Ising Inputs (J, h, num_sweeps, num_reads, seed)"] --> VAL["validation.validate_input + validate_parameters"]
+    VAL --> SCHED["validation.compute_schedule_parameters (beta_0, beta_f, delta)"]
+    SCHED --> SAMP["DigitalAnnealerSampler.sample -> _sample_single_read"]
+    SAMP --> INIT["Sweep 0: numba_kernel.parallel_trial_mc_step_numba (init delta_E)"]
+    INIT --> PROB["numba_kernel.compute_acceptance_probabilities_numba (exp(-beta * (delta_E - E_off)))"]
+    PROB --> TRIAL["numba_kernel.xorshift32 parallel trial over N spins"]
+    TRIAL --> BRANCH{"Any candidate flip accepted?"}
+    BRANCH -->|"No"| ESC["Plateau escape: E_off += delta"]
+    BRANCH -->|"Yes"| FLIP["Select 1 accepted spin, update_delta_energies_after_flip_numba, flip, E_off = 0.0"]
+    ESC --> LOOP["Next sweep in geometric beta_schedule"]
+    FLIP --> LOOP
+    LOOP --> OUT["numba_kernel.ising_energy_numba -> list of {sample, energy}"]
+```
+
+```mermaid
+sequenceDiagram
+    participant Caller as "Python Caller"
+    participant Sampler as "DigitalAnnealerSampler"
+    participant Val as "validation"
+    participant Kernel as "numba_kernel (@njit)"
+
+    Caller->>Sampler: sample(J, h, num_sweeps, num_reads)
+    Sampler->>Val: validate_input(J, h) & validate_parameters(num_sweeps, num_reads)
+    Sampler->>Val: compute_schedule_parameters(J, h)
+    Val-->>Sampler: beta_0, beta_f, delta
+    loop read_index in range(num_reads)
+        Sampler->>Kernel: Sweep 0: parallel_trial_mc_step_numba(s, J, h, beta, E_off, delta)
+        loop remaining sweeps along geometric beta_schedule
+            Sampler->>Kernel: compute_acceptance_probabilities_numba(delta_E, beta, E_off)
+            Kernel-->>Sampler: acceptance probabilities P
+            Sampler->>Kernel: xorshift32 trial over N spins
+            alt accepted_indices is empty
+                Sampler->>Sampler: E_off += delta
+            else accepted_indices non-empty
+                Sampler->>Kernel: update_delta_energies_after_flip_numba(delta_E, s, J, selected_index)
+                Sampler->>Sampler: flip spin & reset E_off = 0.0
+            end
+        end
+        Sampler->>Kernel: ising_energy_numba(s, J, h)
+    end
+    Sampler-->>Caller: results list of {sample, energy}
+```
 
 1. **Local Field Maintenance**: Maintains effective local fields $h_i^{\text{eff}}$ such that the candidate spin-flip energy jump $\Delta E_i = 2 s_i h_i^{\text{eff}}$.
 2. **Acceptance Probability with Offset**: Transitions are accepted with probability $P(\Delta E_i) = \min(1, \exp(-\beta (\Delta E_i - E_{\text{off}})))$.
